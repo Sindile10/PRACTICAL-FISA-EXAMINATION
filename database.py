@@ -91,4 +91,4 @@ def demonstrate_rollback(db_path=DB_NAME):
 def row_to_dict(row):
     keys = ("learner_id", "name", "programme", "quiz_mark", "learner_type",
             "registration_date", "follow_up_date")
-    return dict(zip(keys, row)).
+    return dict(zip(keys, row))

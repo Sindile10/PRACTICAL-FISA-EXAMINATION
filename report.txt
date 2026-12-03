@@ -11,4 +11,4 @@ Validated score array count: 4
 REJECTED ROWS:
 Line 5: Quiz mark must be a whole number.
 
-Final summary: 4 learner records currently stored.
+Final summary: 4 learner records currently stored

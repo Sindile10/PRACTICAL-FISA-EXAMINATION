@@ -2,13 +2,13 @@ LEARNER SUCCESS DESK REPORT
 ================================
 Valid imported rows: 3
 Rejected imported rows: 1
-PASS learners in database: 2
+PASS learners in database: 3
 AT RISK learners in database: 1
-Distinct programmes: Data, Python
-Total fees for accepted database learners: R1000.00
-Validated score array count: 3
+Distinct programmes: Data, Java, Python
+Total fees for accepted database learners: R1500.00
+Validated score array count: 4
 
 REJECTED ROWS:
 Line 5: Quiz mark must be a whole number.
 
-Final summary: 3 learner records currently stored.
+Final summary: 4 learner records currently stored.

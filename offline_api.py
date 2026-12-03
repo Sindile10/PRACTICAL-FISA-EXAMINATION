@@ -39,4 +39,4 @@ def delete_learner_api(learner_id):
     try:
         return database.delete_learner(learner_id) > 0
     except (sqlite3.Error, OSError) as exc:
-        return _error(exc).
+        return _error(exc)

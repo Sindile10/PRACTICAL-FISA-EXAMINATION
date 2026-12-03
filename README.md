@@ -2,7 +2,7 @@
 
 ## Application flow
 
-1. **Input:** Read learner record from `learner.csv`.
+1. **Input:** Read learner record from `learner.csv` who are registared.
 2. **Validation:** Open the file safely and accept only csv when each record is processed.
 3. **Calculations:** Count the number in the `learners.csv` file. 
 4. **Storage:** Store learner's data in the `learners.csv` file.

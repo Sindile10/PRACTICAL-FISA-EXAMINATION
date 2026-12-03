@@ -160,4 +160,4 @@ def summarise_records(records):
         "scores": scores
     }
 
-    return results.
+    return results

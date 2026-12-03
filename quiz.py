@@ -44,4 +44,4 @@ def sort_by_quiz_mark(learners):
         reverse=True
     )
 
-    return sorted_learners.
+    return sorted_learners

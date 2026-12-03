@@ -1,202 +1,268 @@
-from datetime import date, timedelta
-from pathlib import Path
 import csv
-from typing import Any
+import random
+import tkinter as tk
+from tkinter import ttk, messagebox
+from array import array
+from pathlib import Path
+import zipfile
 
-from quiz import (
-    MINIMUM_PASS_MARK,
-    QUIZ_SETTINGS,
-    build_quiz_array,
-    quiz_percentage,
-    sort_by_quiz_mark,
-    validate_quiz_mark,
-)
-from logic import FEE_SETTINGS, fee_for_learner, format_currency, total_fees_for_learners
+import database
+from logic import normalise_and_validate, summarise_records, calculate_outcome
 
-APP_NAME = "LEARNER SUCCESS DESK"
-REQUIRED_FIELDS = (
-    "learner_id",
-    "name",
-    "program",
-    "quiz_mark",
-    "learner_type",
-    "registered_on",
-)
-TEXT_FIELDS = ("learner_id", "name", "program", "learner_type")
-FOLLOW_UP_DAYS = 7
+BASE_DIR = Path(__file__).resolve().parent
+CSV_FILE = BASE_DIR / "learner.csv"
+LEGACY_CSV_FILE = BASE_DIR / "learners.csv"
+REPORT_FILE = BASE_DIR / "report.txt"
 
 
-def normalize_learner_type(value: str) -> tuple[str | None, str | None]:
-    """Normalize a learner type and reject values outside the supported choices."""
-    normalized = value.strip().title()
-    if normalized in {"Standard", "Funded"}:
-        return normalized, None
-    return None, f"learner_type must be Standard or Funded; got {value!r}"
-
-
-def classify_outcome(learner: dict[str, Any]) -> str:
-    """Classify a validated learner as PASS or AT RISK."""
-    mark = int(learner["quiz_mark"])
-    if mark >= MINIMUM_PASS_MARK:
-        return "PASS"
-    elif mark >= 0:
-        return "AT RISK"
-    return "INVALID MARK"
-
-
-def load_learners(csv_path: Path) -> tuple[list[dict[str, Any]], list[tuple[int, str]]]:
-    """Read, clean, and validate learner records from a CSV file."""
-    accepted: list[dict[str, Any]] = []
-    rejected: list[tuple[int, str]] = []
-
-    if not csv_path.exists():
-        return accepted, [(0, f"file not found: {csv_path}")]
-    if csv_path.stat().st_size == 0:
-        return accepted, [(0, "file is empty; expected a header row")]
-
+def load_csv(path=CSV_FILE):
+    accepted, rejected = [], []
+    if path == CSV_FILE and not path.exists() and LEGACY_CSV_FILE.exists():
+        path = LEGACY_CSV_FILE
     try:
-        with csv_path.open("r", newline="", encoding="utf-8-sig") as csv_file:
-            reader = csv.DictReader(csv_file, skipinitialspace=True)
-            if reader.fieldnames is None:
-                return accepted, [(0, "missing header row")]
-
-            missing_headers = [
-                field
-                for field in REQUIRED_FIELDS
-                if field not in reader.fieldnames
-                and not (field == "program" and "programme" in reader.fieldnames)
-            ]
-            if missing_headers:
-                rejected.append((0, "missing header(s): " + ", ".join(missing_headers)))
-
-            for row in reader:
-                line_number = reader.line_num
-                if None in row:
-                    rejected.append((line_number, "too many values for CSV columns"))
-                    continue
-
-                cleaned = {
-                    field: (row.get(field).strip() if isinstance(row.get(field), str) else "")
-                    for field in REQUIRED_FIELDS
-                    if field != "program"
-                }
-                program_value = row.get("program") or row.get("programme")
-                cleaned["program"] = program_value.strip() if isinstance(program_value, str) else ""
-
-                empty_fields = [field for field in REQUIRED_FIELDS if not cleaned[field]]
-                if empty_fields:
-                    rejected.append((line_number, "missing value(s): " + ", ".join(empty_fields)))
-                    continue
-
-                quiz_mark, quiz_error = validate_quiz_mark(cleaned["quiz_mark"])
-                if quiz_error:
-                    rejected.append((line_number, quiz_error))
-                    continue
-                assert quiz_mark is not None
-
-                learner_type, type_error = normalize_learner_type(cleaned["learner_type"])
-                if type_error:
-                    rejected.append((line_number, type_error))
-                    continue
-                assert learner_type is not None
-
-                date_text = cleaned["registered_on"]
-                try:
-                    registered_on = date.fromisoformat(date_text)
-                    if registered_on.isoformat() != date_text:
-                        raise ValueError
-                except ValueError:
-                    rejected.append((line_number, f"registered_on must use YYYY-MM-DD format; got {date_text!r}"))
-                    continue
-
-                learner: dict[str, Any] = {field: cleaned[field] for field in TEXT_FIELDS}
-                learner["learner_type"] = learner_type
-                learner["quiz_mark"] = quiz_mark
-                learner["registered_on"] = registered_on
-                learner["follow_up_on"] = registered_on + timedelta(days=FOLLOW_UP_DAYS)
-                learner["percentage"] = quiz_percentage(quiz_mark)
-                accepted.append(learner)
-    except (OSError, csv.Error, UnicodeError) as error:
-        rejected.append((0, f"could not read CSV: {error}"))
-
+        with open(path, newline="", encoding="utf-8-sig") as csvfile:
+            reader = csv.DictReader(csvfile)
+            required = {"learner_id", "name", "programme", "quiz_mark", "learner_type"}
+            has_registration_date = reader.fieldnames and (
+                "registration_date" in reader.fieldnames or "registered_on" in reader.fieldnames
+            )
+            if not reader.fieldnames or not required.issubset(set(reader.fieldnames)) or not has_registration_date:
+                raise ValueError("CSV headings must be: " + ", ".join(sorted(required)))
+            for line_no, row in enumerate(reader, start=2):
+                row["registration_date"] = row.get("registration_date") or row.get("registered_on", "")
+                record, error = normalise_and_validate(row)
+                if error:
+                    rejected.append((line_no, error))
+                else:
+                    accepted.append(record)
+    except (OSError, csv.Error, UnicodeError, ValueError) as exc:
+        rejected.append((0, f"CSV could not be read: {exc}"))
+    accepted.sort(key=lambda item: item["name"].casefold())
     return accepted, rejected
 
 
-def search_learner(accepted: list[dict[str, Any]], learner_id: str) -> dict[str, Any] | None:
-    """Find a learner by ID, ignoring surrounding whitespace and letter case."""
-    wanted = learner_id.strip().lower()
-    for learner in accepted:
-        if str(learner["learner_id"]).lower() == wanted:
-            return learner
-    return None
+def make_report(accepted, rejected, all_records):
+    summary = summarise_records(all_records)
+    lines = [
+        "LEARNER SUCCESS DESK REPORT",
+        "=" * 32,
+        f"Valid imported rows: {len(accepted)}",
+        f"Rejected imported rows: {len(rejected)}",
+        f"PASS learners in database: {summary['pass_count']}",
+        f"AT RISK learners in database: {summary['at_risk_count']}",
+        "Distinct programmes: " + (", ".join(sorted(summary["programmes"])) or "None"),
+        f"Total fees for accepted database learners: R{summary['total_fees']:.2f}",
+        f"Validated score array count: {len(array('i', summary['scores']))}",
+        "",
+        "REJECTED ROWS:"
+    ]
+    lines += [f"Line {line}: {reason}" for line, reason in rejected] or ["None"]
+    REPORT_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    content = REPORT_FILE.read_text(encoding="utf-8")
+    with open(REPORT_FILE, "a", encoding="utf-8") as report:
+        report.write(f"\nFinal summary: {len(all_records)} learner records currently stored.\n")
+    with zipfile.ZipFile(BASE_DIR / "backup.zip", "w", zipfile.ZIP_DEFLATED) as backup:
+        backup.write(REPORT_FILE, arcname="report.txt")
+    return content
 
 
-def count_learners(csv_path: Path) -> int:
-    """Return the number of valid learner records in a CSV file."""
-    accepted, _ = load_learners(csv_path)
-    return len(accepted)
+class LearnerApp:
+    def __init__(self, root):
+        self.root = root
+        root.title("Learner Success Desk")
+        root.geometry("1080x650")
+        root.minsize(900, 560)
 
+        form = ttk.LabelFrame(root, text="Learner details", padding=10)
+        form.pack(fill="x", padx=12, pady=8)
 
-def main() -> None:
-    csv_path = Path(__file__).with_name("learners.csv")
-    accepted, rejected = load_learners(csv_path)
+        self.vars = {key: tk.StringVar() for key in
+                     ("learner_id", "name", "programme", "quiz_mark",
+                      "learner_type", "registration_date")}
+        fields = [
+            ("Learner ID", "learner_id"), ("Learner name", "name"),
+            ("Programme", "programme"), ("Quiz mark (0-100)", "quiz_mark"),
+            ("Learner type", "learner_type"), ("Registration date (YYYY-MM-DD)", "registration_date")
+        ]
+        for i, (label, key) in enumerate(fields):
+            r, c = divmod(i, 3)
+            ttk.Label(form, text=label).grid(row=r*2, column=c, sticky="w", padx=6, pady=(2, 0))
+            if key == "learner_type":
+                widget = ttk.Combobox(form, textvariable=self.vars[key],
+                                      values=("Standard", "Funded"), state="readonly", width=25)
+                self.vars[key].set("Standard")
+            else:
+                widget = ttk.Entry(form, textvariable=self.vars[key], width=29)
+            widget.grid(row=r*2+1, column=c, sticky="ew", padx=6, pady=(0, 8))
+        for c in range(3):
+            form.columnconfigure(c, weight=1)
 
-    print(f"Application: {APP_NAME}")
-    print("Application settings/rules:")
-    for setting in QUIZ_SETTINGS:
-        print(f"- {setting}")
-    for setting in FEE_SETTINGS:
-        print(f"- {setting}")
-    print(f"Follow-up date: {FOLLOW_UP_DAYS} days after registration")
+        actions = ttk.Frame(root)
+        actions.pack(fill="x", padx=12, pady=4)
+        for label, command in [
+            ("Add", self.add), ("Find by ID", self.find),
+            ("Update quiz mark", self.update), ("Delete", self.delete),
+            ("Refresh", self.refresh), ("Summary", self.show_summary),
+            ("Learning Break Game", self.open_game), ("Generate report", self.report)
+        ]:
+            ttk.Button(actions, text=label, command=command).pack(side="left", padx=3, pady=3)
 
-    print("\nAccepted learners:")
-    pass_count = 0
-    at_risk_count = 0
-    for learner in accepted:
-        outcome = classify_outcome(learner)
-        fee = fee_for_learner(learner)
-        if outcome == "PASS":
-            pass_count += 1
-        elif outcome == "AT RISK":
-            at_risk_count += 1
+        self.status = tk.StringVar(value="Ready. Data is stored locally in SQLite.")
+        ttk.Label(root, textvariable=self.status, foreground="blue").pack(fill="x", padx=14, pady=5)
+
+        table_frame = ttk.Frame(root)
+        table_frame.pack(fill="both", expand=True, padx=12, pady=8)
+        columns = ("learner_id", "name", "programme", "quiz_mark", "outcome",
+                   "learner_type", "registration_date", "follow_up_date")
+        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings")
+        headings = ("Learner ID", "Name", "Programme", "Mark", "Outcome",
+                    "Type", "Registered", "Follow-up")
+        widths = (95, 150, 130, 55, 85, 85, 105, 105)
+        for col, heading, width in zip(columns, headings, widths):
+            self.tree.heading(col, text=heading)
+            self.tree.column(col, width=width, anchor="center")
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self.refresh()
+
+    def form_record(self):
+        raw = {key: var.get() for key, var in self.vars.items()}
+        return normalise_and_validate(raw)
+
+    def add(self):
+        record, error = self.form_record()
+        if error:
+            self.status.set("Validation error: " + error)
+            return
+        try:
+            database.insert_learner(record)
+            self.status.set("Learner added successfully.")
+            self.refresh()
+        except Exception as exc:
+            self.status.set("Could not add learner (ID may already exist): " + str(exc))
+
+    def find(self):
+        learner = database.get_learner(self.vars["learner_id"].get().strip())
+        if not learner:
+            self.status.set("No learner found with that ID.")
+            return
+        for key in self.vars:
+            self.vars[key].set(str(learner[key]))
+        self.status.set("Learner record found.")
+
+    def update(self):
+        learner_id = self.vars["learner_id"].get().strip()
+        mark_text = self.vars["quiz_mark"].get().strip()
+        try:
+            mark = int(mark_text)
+            calculate_outcome(mark)
+            changed = database.update_mark(learner_id, mark)
+            self.status.set("Quiz mark updated." if changed else "No learner found with that ID.")
+            self.refresh()
+        except ValueError as exc:
+            self.status.set("Validation error: " + str(exc))
+
+    def delete(self):
+        learner_id = self.vars["learner_id"].get().strip()
+        if not learner_id:
+            self.status.set("Enter a learner ID before deleting.")
+            return
+        changed = database.delete_learner(learner_id)
+        self.status.set("Learner deleted." if changed else "No learner found with that ID.")
+        self.refresh()
+
+    def refresh(self):
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for r in database.get_all_learners():
+            self.tree.insert("", "end", values=(
+                r["learner_id"], r["name"], r["programme"], r["quiz_mark"],
+                calculate_outcome(int(r["quiz_mark"])), r["learner_type"],
+                r["registration_date"], r["follow_up_date"]))
+        self.status.set(f"Showing {len(database.get_all_learners())} saved learner(s).")
+
+    def show_summary(self):
+        records = database.get_all_learners()
+        s = summarise_records(records)
+        messagebox.showinfo("Learner summary",
+            f"PASS: {s['pass_count']}\nAT RISK: {s['at_risk_count']}\n"
+            f"Programmes: {', '.join(sorted(s['programmes']))}\n"
+            f"Total fees: R{s['total_fees']:.2f}\nScore array total: {sum(array('i', s['scores']))}")
+
+    def report(self):
+        accepted, rejected = load_csv()
+        content = make_report(accepted, rejected, database.get_all_learners())
+        self.status.set(f"Report generated: {REPORT_FILE.name}")
+        messagebox.showinfo("Report generated", content[:1500])
+
+    def open_game(self):
+        GameWindow(self.root)
+
+class GameWindow:
+    def __init__(self, parent):
+        self.window = tk.Toplevel(parent)
+        self.window.title("Learning Break Challenge")
+        self.window.geometry("320x220")
+        self.secret = random.randint(1, 5)
+        self.attempts = 0
+        self.finished = False
+        ttk.Label(self.window, text="Guess the secret number (1 to 5)").pack(pady=12)
+        self.guess = tk.StringVar()
+        ttk.Entry(self.window, textvariable=self.guess).pack()
+        ttk.Button(self.window, text="Guess", command=self.check).pack(pady=6)
+        self.feedback = tk.StringVar(value="You have 3 valid attempts.")
+        ttk.Label(self.window, textvariable=self.feedback, wraplength=280).pack(pady=5)
+        ttk.Button(self.window, text="New Game", command=self.new_game).pack()
+
+    def check(self):
+        if self.finished:
+            self.feedback.set("Game finished. Choose New Game.")
+            return
+        try:
+            value = int(self.guess.get().strip())
+            if not 1 <= value <= 5:
+                raise ValueError
+        except ValueError:
+            self.feedback.set("Enter a whole number from 1 to 5. No attempt used.")
+            return
+        self.attempts += 1
+        if value == self.secret:
+            self.feedback.set(f"Correct! You won in {self.attempts} attempt(s).")
+            self.finished = True
+        elif self.attempts >= 3:
+            self.feedback.set(f"You lose. The number was {self.secret}. Choose New Game.")
+            self.finished = True
+        elif value < self.secret:
+            self.feedback.set(f"Too low. {3-self.attempts} attempt(s) left.")
         else:
-            print(f"Unexpected quiz result for {learner['learner_id']}: {outcome}")
-        print(
-            f"- {learner['learner_id']}: {learner['name']} | {learner['program']} | "
-            f"{learner['quiz_mark']}% | {outcome} | fee={format_currency(fee)} | "
-            f"registered={learner['registered_on'].isoformat()} | "
-            f"follow-up={learner['follow_up_on'].isoformat()}"
-        )
+            self.feedback.set(f"Too high. {3-self.attempts} attempt(s) left.")
 
-    print("\nRejected records:")
-    if rejected:
-        for line_number, reason in rejected:
-            location = f"Line {line_number}" if line_number else "File"
-            print(f"- {location}: {reason}")
-    else:
-        print("- None")
+    def new_game(self):
+        self.secret = random.randint(1, 5)
+        self.attempts = 0
+        self.finished = False
+        self.guess.set("")
+        self.feedback.set("New game! You have 3 valid attempts.")
 
-    total_fees = total_fees_for_learners(accepted)
-    programmes = {str(learner["program"]) for learner in accepted}
-    print("\nSummary:")
-    print(f"Accepted learners: {len(accepted)}; rejected records: {len(rejected)}")
-    print(f"PASS: {pass_count}; AT RISK: {at_risk_count}")
-    print("Distinct programmes: " + (", ".join(sorted(programmes)) if programmes else "None"))
-    print(f"Total fees for accepted learners: {format_currency(total_fees)}")
 
-    quiz_scores = build_quiz_array(accepted)
-    print(f"Quiz score array: {quiz_scores.tolist()} (count={len(quiz_scores)}, total={sum(quiz_scores)})")
-    print("Learners sorted by quiz mark (highest first):")
-    for learner in sort_by_quiz_mark(accepted):
-        print(f"- {learner['name']}: {learner['quiz_mark']}%")
-
-    search_id = accepted[0]["learner_id"] if accepted else ""
-    found = search_learner(accepted, search_id)
-    if found:
-        print(f"Search result for {search_id}: {found['name']} ({found['program']})")
-    else:
-        print(f"Search result for {search_id}: No learner found (no accepted learners to search).")
+def main():
+    database.initialise_database()
+    accepted, rejected = load_csv()
+    database.import_once(accepted)
+    # Create initial report, preserving rejected-row explanations.
+    try:
+        make_report(accepted, rejected, database.get_all_learners())
+    except (OSError, ValueError) as exc:
+        print("Report generation failed:", exc)
+    database.demonstrate_rollback()
+    root = tk.Tk()
+    LearnerApp(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":
     main()
+
+
